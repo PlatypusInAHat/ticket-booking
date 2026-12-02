@@ -37,7 +37,7 @@ export function WaitingRoom({ queue, onLeave }: { queue: QueueState; onLeave: ()
             You're in the queue
           </h1>
           <p className="mt-2 text-pretty text-muted">
-            Lots of people are buying right now. Keep this tab open: checkout continues on its own when it's your turn.
+            Keep this tab open. Ticket selection opens automatically when it’s your turn.
           </p>
 
           <div className="mt-8 flex items-end justify-between gap-6" aria-live="polite">
@@ -68,7 +68,7 @@ export function WaitingRoom({ queue, onLeave }: { queue: QueueState; onLeave: ()
         <Perforation groundClassName="bg-background" />
 
         <div className="paper flex flex-wrap items-center justify-between gap-3 px-6 py-5 sm:px-8">
-          <p className="max-w-xs text-sm text-paper-muted">Your cart is saved. Leaving the queue gives up your place.</p>
+          <p className="max-w-xs text-sm text-paper-muted">You can return to the event list while you wait.</p>
           <Button variant="secondary" onClick={onLeave}>
             Leave queue
           </Button>

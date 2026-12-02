@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
-import { useParams, Link } from "react-router-dom"
+import { Navigate, useNavigate, useParams, Link } from "react-router-dom"
 import {
   Calendar,
   Check,
@@ -18,7 +18,9 @@ import { TicketTierCard } from "@/components/TicketTierCard"
 import { SeatMap } from "@/components/SeatMap"
 import { EventCard } from "@/components/EventCard"
 import { formatCurrency, formatDate, formatTime } from "@/lib/utils"
-import { useAppDispatch } from "@/store"
+import { WaitingRoom, type QueueState } from "@/components/WaitingRoom"
+import { enterEvent, readAdmission } from "@/utils/eventAdmission"
+import { useAppDispatch, useAppSelector } from "@/store"
 import { addToCart } from "@/store/cartSlice"
 import { eventsAPI, ticketsAPI } from "@/services/api"
 import { mapApiEventToEventItem } from "@/utils/eventMapper"
@@ -27,6 +29,18 @@ import { loadCatalog } from "@/lib/catalogCache"
 export function EventDetail() {
   // The route is /events/:id; the value is an event id or slug, both resolved by the catalog service.
   const { id: slug } = useParams<{ id: string }>()
+  const user = useAppSelector((state: any) => state.auth.user)
+  const userId = String(user?._id || user?.id || "")
+  if (!slug) return <Navigate to="/events" replace />
+  if (!userId) return <Navigate to="/login" replace state={{ eventId: slug }} />
+  return <AdmittedEvent key={`${userId}:${slug}`} slug={slug} userId={userId} />
+}
+
+function AdmittedEvent({ slug, userId }: { slug: string; userId: string }) {
+  const navigate = useNavigate()
+  const cartScope = useAppSelector((state: any) => [...new Set<string>(state.cart.items.map((i: any) => String(i.eventId || i.event?._id || i.event || "")).filter(Boolean))].sort().join(","))
+  const [queue, setQueue] = useState<QueueState | null>(null)
+  const [attempt, setAttempt] = useState(0)
   const dispatch = useAppDispatch()
 
   const [event, setEvent] = useState<EventItem | null>(null)
@@ -40,6 +54,11 @@ export function EventDetail() {
 
   useEffect(() => {
     const controller = new AbortController()
+    let expiryTimer: number | undefined
+    setEvent(null)
+    setQueue(null)
+    setSelectedSeats([])
+    setQuantity(1)
 
     const loadEvent = async () => {
       if (!slug) {
@@ -54,6 +73,12 @@ export function EventDetail() {
       try {
         const eventResponse = await eventsAPI.getEventById(slug, { signal: controller.signal })
         const apiEvent = eventResponse.data.data
+        const eventId = String(apiEvent.id || apiEvent._id)
+        const scope = [...new Set([...cartScope.split(",").filter(Boolean), eventId])]
+        const pass = await enterEvent(userId, scope, controller.signal, setQueue)
+        if (controller.signal.aborted) return
+        setQueue(null)
+        expiryTimer = window.setTimeout(() => setAttempt(n => n + 1), Math.max(0, pass.expiresAt - Date.now()))
         const ticketsResponse = await ticketsAPI.getAll(
           { eventId: apiEvent.id || apiEvent._id, limit: 100 },
           { signal: controller.signal },
@@ -78,6 +103,8 @@ export function EventDetail() {
             // Related events are optional; the page works without them.
           })
       } catch (err: any) {
+        if (controller.signal.aborted) return
+        setQueue(null)
         if (err.name === "CanceledError" || err.code === "ERR_CANCELED") return
         setError(err.response?.data?.message || "Could not load event details.")
       } finally {
@@ -86,8 +113,8 @@ export function EventDetail() {
     }
 
     loadEvent()
-    return () => controller.abort()
-  }, [slug])
+    return () => { controller.abort(); window.clearTimeout(expiryTimer) }
+  }, [slug, userId, cartScope, attempt])
 
   const soldOut = event?.status === "soldout"
   const tier = useMemo(
@@ -101,6 +128,7 @@ export function EventDetail() {
 
   const handleAdd = () => {
     if (!event || !tier || soldOut || checkoutQuantity === 0) return
+    if (!readAdmission(userId, [event.id])) { setAttempt(n => n + 1); return }
     dispatch(
       addToCart({
         _id: tier.id,
@@ -124,6 +152,7 @@ export function EventDetail() {
     setTimeout(() => setAdded(false), 2200)
   }
 
+  if (queue) return <WaitingRoom queue={queue} onLeave={() => navigate("/events")} />
   if (loading) {
     return (
       <div className="mx-auto max-w-7xl px-4 py-24 sm:px-6 lg:px-8">
