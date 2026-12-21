@@ -5,7 +5,7 @@ const catalogServicePackage = require('../services/catalog/src');
 const { sampleTickets, sampleUsers, upsertUser } = require('./seed');
 
 const { User } = authServicePackage.models;
-const { Ticket, Company, Event, SeatLock } = catalogServicePackage.models;
+const { Ticket, Company, Event, EventSession, SeatLock } = catalogServicePackage.models;
 
 dotenv.config();
 
@@ -36,6 +36,7 @@ const seedCatalogDb = async (adminUser) => {
 
   await SeatLock.deleteMany({});
   await Ticket.deleteMany({});
+  await EventSession.deleteMany({});
   await Event.deleteMany({});
   await Company.deleteMany({});
 
@@ -88,10 +89,19 @@ const seedCatalogDb = async (adminUser) => {
     }
   })));
 
+  const sessions = await EventSession.insertMany(sampleTickets.map((ticket, index) => ({
+    event: events[index]._id,
+    startsAt: ticket.date,
+    endsAt: new Date(ticket.date.getTime() + 3 * 60 * 60 * 1000),
+    status: 'active'
+  })));
+
   const ticketsToCreate = sampleTickets.map((ticket, index) => ({
     ...ticket,
     event: events[index]._id,
+    session: sessions[index]._id,
     company: demoCompany._id,
+    name: `${ticket.eventName} ${ticket.category || 'standard'}`,
     ticketName: `${ticket.category || 'standard'} ticket`,
     ticketType: ticket.category === 'vip' ? 'vip' : 'general_admission',
     currency: 'VND',

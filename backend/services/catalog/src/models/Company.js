@@ -7,6 +7,12 @@ const companySchema = new mongoose.Schema({
     required: true,
     trim: true
   },
+  organizationType: {
+    type: String,
+    enum: ['event_organizer', 'venue_partner', 'sponsor'],
+    default: 'event_organizer',
+    index: true
+  },
   legalName: {
     type: String,
     trim: true,

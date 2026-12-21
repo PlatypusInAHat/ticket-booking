@@ -79,6 +79,7 @@ const getEvents = async (query = {}) => {
 
   const [events, total] = await Promise.all([
     Event.find(filter)
+      .select('company organizerDetails title slug eventType description coverImage location startsAt endsAt timezone status saleWindow admission stats tags')
       .populate('company', 'name slug logo status')
       .skip(skip)
       .limit(parsedLimit)

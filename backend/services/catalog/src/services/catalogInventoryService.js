@@ -124,6 +124,10 @@ const getBucketCount = (ticket) => Math.min(
   Math.max(2, ticket.totalSeats)
 );
 
+const bucketInitializationCache = new Map();
+const BUCKET_CACHE_TTL_MS = 30000;
+const BUCKET_CACHE_MAX_ENTRIES = 1000;
+
 const ensureInventoryBuckets = async (ticket) => {
   const bucketCount = getBucketCount(ticket);
   const totalSeats = Math.max(0, Number(ticket.totalSeats || 0));
@@ -153,7 +157,7 @@ const ensureInventoryBuckets = async (ticket) => {
     );
   } catch (error) {
     const writeErrors = error.writeErrors || [];
-    if (error.code !== 11000 && !writeErrors.every(item => item.code === 11000)) {
+    if (error.code !== 11000 && !(writeErrors.length > 0 && writeErrors.every(item => item.code === 11000))) {
       throw error;
     }
   }
@@ -161,8 +165,30 @@ const ensureInventoryBuckets = async (ticket) => {
   return bucketCount;
 };
 
+const ensureBucketsForReservation = async (ticket) => {
+  const key = `${mongoose.connection.name}:${ticket._id}:${getBucketCount(ticket)}`;
+  const now = Date.now();
+  const cached = bucketInitializationCache.get(key);
+  if (cached && (cached.pending || cached.expiresAt > now)) return cached.promise;
+
+  if (bucketInitializationCache.size >= BUCKET_CACHE_MAX_ENTRIES && !cached) {
+    bucketInitializationCache.delete(bucketInitializationCache.keys().next().value);
+  }
+  const entry = { pending: true, expiresAt: 0 };
+  entry.promise = ensureInventoryBuckets(ticket).then((count) => {
+    entry.pending = false;
+    entry.expiresAt = Date.now() + BUCKET_CACHE_TTL_MS;
+    return count;
+  }).catch((error) => {
+    if (bucketInitializationCache.get(key) === entry) bucketInitializationCache.delete(key);
+    throw error;
+  });
+  bucketInitializationCache.set(key, entry);
+  return entry.promise;
+};
+
 const reserveFromBuckets = async (ticket, quantity) => {
-  const bucketCount = await ensureInventoryBuckets(ticket);
+  const bucketCount = await ensureBucketsForReservation(ticket);
   let remaining = quantity;
   const allocations = [];
   const startIndex = Math.floor(Math.random() * bucketCount);
@@ -426,7 +452,7 @@ const releaseTickets = async (bookingTickets = [], { restoreRevenue = false, res
       eventStats['stats.revenue'] = -Number(item.subtotal || 0);
     }
 
-    await incrementEventStats(ticket.event, eventStats);
+    if (Object.keys(eventStats).length > 0) await incrementEventStats(ticket.event, eventStats);
     released.push({ ticketId, quantity, seatCodes: item.seatCodes });
   }
 
@@ -447,14 +473,6 @@ const reserveTickets = async (tickets = [], options = {}) => {
 
   try {
     for (const item of normalizedTickets) {
-      const policyTicket = await Ticket.findById(item.ticketId)
-        .select('policies.maxTicketsPerUser');
-
-      const maxTicketsPerUser = policyTicket?.policies?.maxTicketsPerUser || 10;
-      if (!policyTicket || item.quantity > maxTicketsPerUser) {
-        throw new ApiError(400, `Ticket ${item.ticketId} allows maximum ${maxTicketsPerUser} tickets per order`);
-      }
-
       let ticket;
 
       const ticketDoc = await Ticket.findOne({
@@ -467,6 +485,11 @@ const reserveTickets = async (tickets = [], options = {}) => {
 
       if (!ticketDoc) {
         throw new ApiError(400, `Ticket ${item.ticketId} is not available`);
+      }
+
+      const maxTicketsPerUser = ticketDoc.policies?.maxTicketsPerUser || 10;
+      if (item.quantity > maxTicketsPerUser) {
+        throw new ApiError(400, `Ticket ${item.ticketId} allows maximum ${maxTicketsPerUser} tickets per order`);
       }
 
       if (!usesBucketInventory(ticketDoc) && ticketDoc.availableSeats < item.quantity) {

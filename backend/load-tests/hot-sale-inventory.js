@@ -29,7 +29,9 @@ export const options = {
   thresholds: {
     inventory_reserve_failures: ['rate<0.01'],
     inventory_reserve_duration: ['p(95)<400', 'p(99)<750'],
-    http_req_failed: ['rate<0.01']
+    http_req_failed: ['rate<0.01'],
+    dropped_iterations: ['count==0'],
+    checks: ['rate==1']
   }
 };
 
@@ -97,7 +99,7 @@ export default function () {
     const items = reserveResponse.json('data.items');
     const releaseResponse = http.post(
       `${catalogUrl}/internal/catalog/tickets/release`,
-      JSON.stringify({ tickets: items }),
+      JSON.stringify({ tickets: items, reservationId: reserveResponse.json('data.reservationId') }),
       { headers: headers(), tags: { operation: 'inventory_release' } }
     );
 

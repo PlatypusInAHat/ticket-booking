@@ -9,7 +9,7 @@ const ticketSchema = new mongoose.Schema({
   },
   session: {
     type: mongoose.Schema.Types.ObjectId,
-    ref: 'Session',
+    ref: 'EventSession',
     required: true,
     index: true
   },

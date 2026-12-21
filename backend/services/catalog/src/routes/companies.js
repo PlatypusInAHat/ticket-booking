@@ -30,7 +30,11 @@ const companyWriteRules = () => [
     .optional()
     .trim()
     .isLength({ max: 40 })
-    .withMessage('Tax code is too long')
+    .withMessage('Tax code is too long'),
+  body('organizationType')
+    .optional()
+    .isIn(['event_organizer', 'venue_partner', 'sponsor'])
+    .withMessage('Organization type is invalid')
 ];
 
 router.get('/', [
@@ -70,7 +74,7 @@ router.get('/', [
     .withMessage('limit must be between 1 and 100'),
   validateRequest
 ], companyController.getCompanies);
-router.get('/:id', [companyIdParam(), validateRequest], companyController.getCompanyById);
+router.get('/:id', [authenticateToken, companyIdParam(), validateRequest], companyController.getCompanyById);
 router.post('/', [
   authenticateToken,
   authorizeRole(['admin', 'organizer']),

@@ -7,7 +7,7 @@ const getCompanies = asyncHandler(async (req, res) => {
 });
 
 const getCompanyById = asyncHandler(async (req, res) => {
-  const company = await companyService.getCompanyById(req.params.id);
+  const company = await companyService.getCompanyById(req.params.id, req.user);
   res.status(200).json(new ApiResponse(200, company));
 });
 

@@ -20,6 +20,13 @@ const canManageCompany = (company, user) => {
   });
 };
 
+const canAccessCompany = (company, user) => {
+  if (!company || !user) return false;
+  if (user.role === 'admin') return true;
+  return company.owner?.toString() === user.id
+    || company.members?.some((member) => member.user?.toString() === user.id);
+};
+
 const getCompanies = async (query = {}, user = null) => {
   const {
     status,
@@ -43,6 +50,14 @@ const getCompanies = async (query = {}, user = null) => {
 
   if (search) {
     filter.$text = { $search: search };
+  }
+
+  // Organizers must never enumerate another organizer's companies.
+  if (user && user.role !== 'admin') {
+    filter.$or = [
+      { owner: user.id },
+      { 'members.user': user.id }
+    ];
   }
 
   if (mine === 'true' && user) {
@@ -71,11 +86,15 @@ const getCompanies = async (query = {}, user = null) => {
   };
 };
 
-const getCompanyById = async (id) => {
+const getCompanyById = async (id, user) => {
   const company = await Company.findById(id);
 
   if (!company) {
     throw new ApiError(404, 'Company not found');
+  }
+
+  if (!canAccessCompany(company, user)) {
+    throw new ApiError(403, 'Not authorized to view this company');
   }
 
   return company;
@@ -108,13 +127,26 @@ const updateCompany = async (id, updateData, user) => {
     throw new ApiError(403, 'Not authorized to update this company');
   }
 
-  Object.assign(company, updateData);
+  const editableFields = [
+    'name', 'legalName', 'organizationType', 'taxCode', 'contact', 'address',
+    'logo', 'description', 'settings'
+  ];
+  editableFields.forEach((field) => {
+    if (updateData[field] !== undefined) company[field] = updateData[field];
+  });
+
+  if (user.role === 'admin') {
+    ['status', 'verification', 'members'].forEach((field) => {
+      if (updateData[field] !== undefined) company[field] = updateData[field];
+    });
+  }
   await company.save();
   return company;
 };
 
 module.exports = {
   canManageCompany,
+  canAccessCompany,
   createCompany,
   getCompanies,
   getCompanyById,
