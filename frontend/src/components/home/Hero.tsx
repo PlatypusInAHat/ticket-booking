@@ -21,6 +21,7 @@ function FeaturedTicket({ event }: { event: EventItem }) {
         <img
           src={event.heroImage || event.image || "/placeholder.svg"}
           alt=""
+          fetchPriority="high"
           className="absolute inset-0 h-full w-full object-cover transition-transform duration-700 group-hover:scale-[1.02]"
         />
         <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-background/95 via-background/60 to-transparent px-5 pb-5 pt-16 sm:px-7 sm:pb-6">

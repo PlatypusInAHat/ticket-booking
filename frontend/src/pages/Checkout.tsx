@@ -2,11 +2,12 @@ import { useCallback, useState } from "react"
 import { Link, useNavigate } from "react-router-dom"
 import { ArrowLeft, Check, Info, Loader2, Lock, Receipt, ShieldCheck } from "lucide-react"
 import { TurnstileWidget } from "@/components/TurnstileWidget"
+import { clearAdmission, readAdmission } from "@/utils/eventAdmission"
 import { Button } from "@/components/ui/Button"
 import { Perforation } from "@/components/ui/Perforation"
 import { useAppDispatch, useAppSelector } from "@/store"
 import { clearCart } from "@/store/cartSlice"
-import { bookingsAPI, paymentAPI, waitingRoomAPI } from "@/services/api"
+import { bookingsAPI, paymentAPI } from "@/services/api"
 import { getDeviceFingerprint } from "@/utils/deviceFingerprint"
 import { cn, formatCurrency } from "@/lib/utils"
 
@@ -53,31 +54,7 @@ export function Checkout() {
   const [promoMessage, setPromoMessage] = useState("")
 
   const grandTotal = promoPreview?.grandTotal ?? totalPrice
-
-  const waitForAdmission = async (deviceFingerprint: string) => {
-    const eventIds = Array.from(
-      new Set(items.map((item: any) => item.eventId || item.event?._id || item.event).filter(Boolean)),
-    )
-    if (eventIds.length === 0) throw new Error("Event information is missing from the cart.")
-
-    const joinResponse = await waitingRoomAPI.join({ eventIds, deviceFingerprint })
-    const entryToken = joinResponse.data.data.entryToken
-    const deadline = Date.now() + 30 * 60 * 1000
-
-    while (Date.now() < deadline) {
-      const statusResponse = await waitingRoomAPI.getStatus(entryToken)
-      const queue = statusResponse.data.data
-      if (queue.state === "admitted") {
-        return queue.accessToken
-      }
-      setStatusText(
-        `You're number ${queue.position} in line. Estimated wait: ${Math.ceil(queue.estimatedWaitSeconds / 60)} min.`,
-      )
-      await new Promise((resolve) => window.setTimeout(resolve, (queue.retryAfterSeconds || 5) * 1000))
-    }
-
-    throw new Error("Your place in the waiting room expired. Please try again.")
-  }
+  const eventIds = [...new Set<string>(items.map((item: any) => String(item.eventId || item.event?._id || item.event || "")))]
 
   const resetTurnstile = useCallback(() => {
     setTurnstileToken("")
@@ -149,14 +126,17 @@ export function Checkout() {
       }
 
       const deviceFingerprint = await getDeviceFingerprint()
-      setStatusText("Joining the ticket waiting room…")
-      const waitingRoomToken = await waitForAdmission(deviceFingerprint)
-      setStatusText("Holding your tickets…")
+      const admission = readAdmission(String(user?._id || user?.id || ""), eventIds)
+      if (!admission) {
+        navigate(eventIds[0] ? `/events/${encodeURIComponent(eventIds[0])}` : "/events")
+        return
+      }
       const bookingResponse = await bookingsAPI.create(
         createBookingPayload({ deviceFingerprint, turnstileToken }),
-        waitingRoomToken,
+        admission.token,
       )
       const booking = bookingResponse.data.data
+      clearAdmission()
 
       window.localStorage.setItem("lastPendingBookingId", booking._id)
 
@@ -203,6 +183,7 @@ export function Checkout() {
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
+
       <Link
         to="/cart"
         className="inline-flex items-center gap-1.5 text-sm text-muted transition-colors hover:text-foreground"

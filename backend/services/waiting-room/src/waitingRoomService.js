@@ -37,7 +37,8 @@ const join = async ({ eventIds, userId, fingerprint }) => {
 
   if (existingEntryId) {
     const existingState = await redis.hGet(entryKey(existingEntryId), 'state');
-    if (existingState === 'waiting' || existingState === 'admitted') {
+    const activeUntil = existingState === 'admitted' ? await redis.zScore(activeKey(campaignId), existingEntryId) : null;
+    if (existingState === 'waiting' || Number(activeUntil) > Date.now()) {
       return { entryToken: existingEntryId, campaignId };
     }
     await redis.del(identityKey);
@@ -79,7 +80,7 @@ if not state then return {-1, -1, redis.call('ZCARD', KEYS[2])} end
 if state == 'admitted' then
   local activeUntil = redis.call('ZSCORE', KEYS[2], ARGV[1])
   if activeUntil and tonumber(activeUntil) > tonumber(ARGV[2]) then
-    return {1, 0, redis.call('ZCARD', KEYS[2])}
+    return {1, 0, redis.call('ZCARD', KEYS[2]), tonumber(activeUntil)}
   end
   redis.call('HSET', KEYS[3], 'state', 'expired')
   return {-1, -1, redis.call('ZCARD', KEYS[2])}
@@ -95,7 +96,7 @@ if active < tonumber(ARGV[3]) and recent < tonumber(ARGV[7]) and rank < tonumber
   redis.call('ZADD', KEYS[4], ARGV[2], ARGV[1])
   redis.call('EXPIRE', KEYS[4], 120)
   redis.call('HSET', KEYS[3], 'state', 'admitted', 'admittedAt', ARGV[2])
-  return {1, 0, active + 1}
+  return {1, 0, active + 1, tonumber(ARGV[2]) + tonumber(ARGV[5])}
 end
 return {0, rank + 1, active}
 `;
@@ -123,7 +124,7 @@ const getStatus = async (entryId) => {
     ]
   });
 
-  const [admitted, position, active] = result.map(Number);
+  const [admitted, position, active, activeUntil] = result.map(Number);
   if (admitted < 0) {
     const error = new Error('Waiting-room entry not found or expired');
     error.statusCode = 404;
@@ -131,14 +132,15 @@ const getStatus = async (entryId) => {
   }
 
   if (admitted === 1) {
+    const expiresIn = Math.max(1, Math.ceil((activeUntil - Date.now()) / 1000));
     const accessToken = signAccessToken({
       entryId,
       eventIds: JSON.parse(entry.eventIds),
       userId: entry.userId,
       fingerprintHash: entry.fingerprintHash,
-      expiresIn: ACCESS_TTL_SECONDS
+      expiresIn
     });
-    return { state: 'admitted', position: 0, active, accessToken, expiresIn: ACCESS_TTL_SECONDS };
+    return { state: 'admitted', position: 0, active, accessToken, expiresIn, expiresAt: activeUntil };
   }
 
   return {

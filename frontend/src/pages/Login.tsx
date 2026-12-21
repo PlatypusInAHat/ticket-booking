@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { Link, useNavigate } from "react-router-dom"
+import { Link, useLocation, useNavigate } from "react-router-dom"
 import { LogIn } from "lucide-react"
 import { AuthCard } from "@/components/layout/AuthCard"
 import { Button } from "@/components/ui/Button"
@@ -20,6 +20,7 @@ export function Login() {
   const [loading, setLoading] = useState(false)
   const dispatch = useAppDispatch()
   const navigate = useNavigate()
+  const returnEvent = useLocation().state?.eventId
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -39,7 +40,7 @@ export function Login() {
           refreshExpiresAt: authData.refreshExpiresAt,
         })
       )
-      navigate("/")
+      navigate(typeof returnEvent === "string" ? `/events/${encodeURIComponent(returnEvent)}` : "/", { replace: true })
     } catch (err: any) {
       const message = err.response?.data?.message || "We couldn't sign you in. Check your email and password, then try again."
       setError(message)
