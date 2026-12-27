@@ -369,7 +369,8 @@ const expirePendingBookings = async (options = {}) => {
   })
     .select('_id')
     .sort({ expiresAt: 1 })
-    .limit(limit);
+    .limit(limit)
+    .lean();
 
   let expiredCount = 0;
 
@@ -429,10 +430,27 @@ const getUserBookings = async (userId, query = {}) => {
   const skip = (currentPage - 1) * pageSize;
   const sort = buildSort(sortBy, order, ['createdAt', 'updatedAt', 'totalAmount', 'bookingNumber'], 'createdAt');
 
-  const [bookings, total] = await Promise.all([
-    Booking.find(filter).sort(sort).skip(skip).limit(pageSize),
-    Booking.countDocuments(filter)
-  ]);
+  let bookings;
+  let total;
+  if (currentPage === 1) {
+    const rows = await Booking.find(filter)
+      .select('-metadata')
+      .sort(sort)
+      .limit(pageSize + 1)
+      .lean();
+    if (rows.length <= pageSize) {
+      bookings = rows;
+      total = rows.length;
+    } else {
+      bookings = rows.slice(0, pageSize);
+      total = await Booking.countDocuments(filter);
+    }
+  } else {
+    [bookings, total] = await Promise.all([
+      Booking.find(filter).select('-metadata').sort(sort).skip(skip).limit(pageSize).lean(),
+      Booking.countDocuments(filter)
+    ]);
+  }
 
   return {
     bookings: bookings.map(attachTicketSnapshots),
@@ -446,7 +464,7 @@ const getUserBookings = async (userId, query = {}) => {
 };
 
 const getBookingById = async (id, user) => {
-  const booking = await Booking.findById(id);
+  const booking = await Booking.findById(id).lean();
 
   if (!booking) {
     throw new ApiError(404, 'Booking not found');

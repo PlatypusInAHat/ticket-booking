@@ -144,16 +144,35 @@ const getEvents = async (query = {}) => {
     'startsAt'
   );
 
-  const [events, total] = await Promise.all([
-    Event.find(filter)
+  // Fetch limit + 1 on page 1 so single-page queries skip countDocuments completely.
+  let events;
+  let total;
+  if (parsedPage === 1) {
+    const rows = await Event.find(filter)
       .select('company organizerDetails title slug eventType description coverImage location startsAt endsAt timezone status saleWindow admission stats tags')
       .populate('company', 'name slug logo status')
-      .skip(skip)
-      .limit(parsedLimit)
+      .limit(parsedLimit + 1)
       .sort(sort)
-      .lean(),
-    Event.countDocuments(filter)
-  ]);
+      .lean();
+    if (rows.length <= parsedLimit) {
+      events = rows;
+      total = rows.length;
+    } else {
+      events = rows.slice(0, parsedLimit);
+      total = await Event.countDocuments(filter);
+    }
+  } else {
+    [events, total] = await Promise.all([
+      Event.find(filter)
+        .select('company organizerDetails title slug eventType description coverImage location startsAt endsAt timezone status saleWindow admission stats tags')
+        .populate('company', 'name slug logo status')
+        .skip(skip)
+        .limit(parsedLimit)
+        .sort(sort)
+        .lean(),
+      Event.countDocuments(filter)
+    ]);
+  }
 
   const summaries = await getTicketSummaries(events.map((event) => event._id));
 

@@ -128,6 +128,65 @@ const bucketInitializationCache = new Map();
 const BUCKET_CACHE_TTL_MS = 30000;
 const BUCKET_CACHE_MAX_ENTRIES = 1000;
 
+const ticketMetaCache = new Map();
+const TICKET_META_CACHE_MAX_ENTRIES = 1000;
+const RESERVE_TICKET_PROJECTION = '_id event name ticketName eventName eventType image location date time currency price totalSeats availableSeats soldSeats inventoryMode inventoryBucketCount policies saleWindow seatMap.mode isActive status visibility';
+
+const getTicketMetaCacheTtlMs = () => {
+  if (process.env.TICKET_META_CACHE_TTL_MS != null) {
+    return Math.max(0, Number.parseInt(process.env.TICKET_META_CACHE_TTL_MS, 10) || 0);
+  }
+  return process.env.NODE_ENV === 'test' ? 0 : 5000;
+};
+
+const invalidateTicketMetaCache = (ticketId) => {
+  if (!ticketId) {
+    ticketMetaCache.clear();
+    return;
+  }
+  ticketMetaCache.delete(`${mongoose.connection.name}:${ticketId}`);
+};
+
+const isWithinSaleWindow = (saleWindow, now) => {
+  if (!saleWindow) return true;
+  if (saleWindow.startsAt && new Date(saleWindow.startsAt) > now) return false;
+  if (saleWindow.endsAt && new Date(saleWindow.endsAt) < now) return false;
+  return true;
+};
+
+const loadTicketForReservation = async (ticketId, now) => {
+  const ttlMs = getTicketMetaCacheTtlMs();
+  const cacheKey = `${mongoose.connection.name}:${ticketId}`;
+  if (ttlMs > 0) {
+    const cached = ticketMetaCache.get(cacheKey);
+    if (cached && cached.expiresAt > now.getTime()) {
+      const doc = cached.doc;
+      if (doc && doc.isActive && doc.status === 'published' && doc.visibility === 'public' && isWithinSaleWindow(doc.saleWindow, now)) {
+        return doc;
+      }
+      return null;
+    }
+  }
+
+  const filter = {
+    _id: ticketId,
+    isActive: true,
+    status: 'published',
+    visibility: 'public',
+    ...buildSaleWindowFilter(now)
+  };
+  const doc = await Ticket.findOne(filter, RESERVE_TICKET_PROJECTION, { lean: true });
+
+  if (ttlMs > 0 && doc && usesBucketInventory(doc)) {
+    if (ticketMetaCache.size >= TICKET_META_CACHE_MAX_ENTRIES) {
+      ticketMetaCache.delete(ticketMetaCache.keys().next().value);
+    }
+    ticketMetaCache.set(cacheKey, { doc, expiresAt: now.getTime() + ttlMs });
+  }
+
+  return doc;
+};
+
 const ensureInventoryBuckets = async (ticket) => {
   const bucketCount = getBucketCount(ticket);
   const totalSeats = Math.max(0, Number(ticket.totalSeats || 0));
@@ -212,10 +271,16 @@ const reserveFromBuckets = async (ticket, quantity) => {
       break;
     }
 
-    const singleSeat = await reserveChunk(1, startIndex, bucketCount) ||
-      (startIndex > 0 ? await reserveChunk(1, 0, startIndex) : null);
+    // When remaining === 1, firstAttempt already searched all buckets for amount=1;
+    // skipping the duplicate pass cuts sold-out MongoDB writes in half.
+    const singleSeat = remaining > 1
+      ? (await reserveChunk(1, startIndex, bucketCount) ||
+        (startIndex > 0 ? await reserveChunk(1, 0, startIndex) : null))
+      : null;
     if (!singleSeat) {
-      await releaseFromBuckets(ticket._id, quantity - remaining);
+      if (allocations.length > 0) {
+        await releaseFromBuckets(ticket._id, quantity - remaining, allocations);
+      }
       throw new ApiError(400, `Not enough seats available for ticket ${ticket._id}`);
     }
 
@@ -226,7 +291,32 @@ const reserveFromBuckets = async (ticket, quantity) => {
   return allocations;
 };
 
-const releaseFromBuckets = async (ticketId, quantity) => {
+const releaseFromBuckets = async (ticketId, quantity, allocations = []) => {
+  const validAllocations = (allocations || []).filter(
+    (entry) => Number.isInteger(entry?.bucketIndex) && Number(entry?.quantity) > 0
+  );
+
+  if (validAllocations.length > 0) {
+    const grouped = new Map();
+    for (const entry of validAllocations) {
+      grouped.set(entry.bucketIndex, (grouped.get(entry.bucketIndex) || 0) + Number(entry.quantity));
+    }
+
+    const ops = Array.from(grouped.entries()).map(([bucketIndex, qty]) => ({
+      updateOne: {
+        filter: { ticket: ticketId, bucketIndex },
+        update: [{
+          $set: {
+            availableSeats: { $min: ['$totalSeats', { $add: ['$availableSeats', qty] }] }
+          }
+        }]
+      }
+    }));
+
+    const result = await InventoryBucket.bulkWrite(ops, { ordered: false });
+    return result?.modifiedCount || quantity;
+  }
+
   let remaining = quantity;
   while (remaining > 0) {
     const released = await InventoryBucket.findOneAndUpdate(
@@ -373,7 +463,7 @@ const markReservedSeats = async (ticket, seatCodes = [], status) => {
 
 const claimReservationTransition = async (reservationId, status, { allowConverted = false } = {}) => {
   if (!reservationId) {
-    return true;
+    return { claimed: true, reservation: null };
   }
 
   const now = new Date();
@@ -386,17 +476,24 @@ const claimReservationTransition = async (reservationId, status, { allowConverte
       status: allowConverted ? { $in: ['active', 'converted'] } : 'active'
     },
     { $set: transition },
-    { new: true }
+    { new: true, lean: true }
   );
 
-  return Boolean(reservation);
+  return { claimed: Boolean(reservation), reservation };
 };
 
-const releaseTickets = async (bookingTickets = [], { restoreRevenue = false, reservationId = '', force = false } = {}) => {
-  if (!force && !(await claimReservationTransition(reservationId, 'released', {
-    allowConverted: restoreRevenue
-  }))) {
-    return { released: [], skipped: true };
+const releaseTickets = async (bookingTickets = [], { restoreRevenue = false, reservationId = '', force = false, bucketAllocations = [] } = {}) => {
+  let storedAllocations = bucketAllocations;
+  if (!force) {
+    const claim = await claimReservationTransition(reservationId, 'released', {
+      allowConverted: restoreRevenue
+    });
+    if (!claim.claimed) {
+      return { released: [], skipped: true };
+    }
+    if (storedAllocations.length === 0 && Array.isArray(claim.reservation?.bucketAllocations)) {
+      storedAllocations = claim.reservation.bucketAllocations;
+    }
   }
 
   const released = [];
@@ -409,18 +506,26 @@ const releaseTickets = async (bookingTickets = [], { restoreRevenue = false, res
       continue;
     }
 
-    let ticket = await Ticket.findById(ticketId);
+    const itemAllocations = storedAllocations.filter((entry) => String(entry.ticket) === String(ticketId));
+    const ttlMs = getTicketMetaCacheTtlMs();
+    const cachedMeta = ttlMs > 0 ? ticketMetaCache.get(`${mongoose.connection.name}:${ticketId}`) : null;
+    let ticket = (cachedMeta && cachedMeta.expiresAt > Date.now() && usesBucketInventory(cachedMeta.doc))
+      ? cachedMeta.doc
+      : await Ticket.findById(ticketId, 'event seatMap.mode inventoryMode availableSeats totalSeats soldSeats status', { lean: true });
     if (!ticket) continue;
 
     if (ticket.seatMap?.mode === 'reserved_seating' && Array.isArray(item.seatCodes)) {
+      const fullTicket = await Ticket.findById(ticketId);
+      if (!fullTicket) continue;
       await releaseSeatLocks(ticketId, item.seatCodes, reservationId);
-      await markReservedSeats(ticket, item.seatCodes, 'available');
-      ticket.availableSeats = Math.min(ticket.totalSeats, ticket.availableSeats + quantity);
-      ticket.soldSeats = Math.max(0, ticket.soldSeats - quantity);
-      ticket.updatedAt = new Date();
-      await ticket.save();
+      await markReservedSeats(fullTicket, item.seatCodes, 'available');
+      fullTicket.availableSeats = Math.min(fullTicket.totalSeats, fullTicket.availableSeats + quantity);
+      fullTicket.soldSeats = Math.max(0, fullTicket.soldSeats - quantity);
+      fullTicket.updatedAt = new Date();
+      await fullTicket.save();
+      ticket = fullTicket;
     } else if (usesBucketInventory(ticket)) {
-      await releaseFromBuckets(ticketId, quantity);
+      await releaseFromBuckets(ticketId, quantity, itemAllocations);
     } else {
       ticket = await Ticket.findOneAndUpdate(
         { _id: ticketId },
@@ -437,7 +542,7 @@ const releaseTickets = async (bookingTickets = [], { restoreRevenue = false, res
             }
           }
         ],
-        { new: true }
+        { new: true, lean: true }
       );
     }
 
@@ -470,18 +575,13 @@ const reserveTickets = async (tickets = [], options = {}) => {
   }
 
   const reservedItems = [];
+  const allBucketAllocations = [];
 
   try {
     for (const item of normalizedTickets) {
       let ticket;
 
-      const ticketDoc = await Ticket.findOne({
-        _id: item.ticketId,
-        isActive: true,
-        status: 'published',
-        visibility: 'public',
-        ...buildSaleWindowFilter(now)
-      });
+      const ticketDoc = await loadTicketForReservation(item.ticketId, now);
 
       if (!ticketDoc) {
         throw new ApiError(400, `Ticket ${item.ticketId} is not available`);
@@ -501,6 +601,17 @@ const reserveTickets = async (tickets = [], options = {}) => {
           throw new ApiError(400, `Must provide exactly ${item.quantity} seat codes for reserved seating`);
         }
 
+        const fullTicketDoc = await Ticket.findOne({
+          _id: item.ticketId,
+          isActive: true,
+          status: 'published',
+          visibility: 'public',
+          ...buildSaleWindowFilter(now)
+        });
+        if (!fullTicketDoc) {
+          throw new ApiError(400, `Ticket ${item.ticketId} is not available`);
+        }
+
         await createSeatLocks({
           ticketId: item.ticketId,
           seatCodes: item.seatCodes,
@@ -510,7 +621,7 @@ const reserveTickets = async (tickets = [], options = {}) => {
         });
 
         let availableCount = 0;
-        ticketDoc.seatMap.sections.forEach(sec => {
+        fullTicketDoc.seatMap.sections.forEach(sec => {
           sec.rows.forEach(row => {
             row.seats.forEach(seat => {
               if (item.seatCodes.includes(seat.code) && seat.status === 'available') {
@@ -526,13 +637,13 @@ const reserveTickets = async (tickets = [], options = {}) => {
           throw new ApiError(400, 'Some selected seats are no longer available');
         }
 
-        ticketDoc.availableSeats -= item.quantity;
-        ticketDoc.soldSeats += item.quantity;
-        if (ticketDoc.availableSeats === 0) ticketDoc.status = 'sold_out';
-        ticketDoc.updatedAt = new Date();
+        fullTicketDoc.availableSeats -= item.quantity;
+        fullTicketDoc.soldSeats += item.quantity;
+        if (fullTicketDoc.availableSeats === 0) fullTicketDoc.status = 'sold_out';
+        fullTicketDoc.updatedAt = new Date();
         
         try {
-          ticket = await ticketDoc.save();
+          ticket = await fullTicketDoc.save();
         } catch (error) {
           await releaseSeatLocks(item.ticketId, item.seatCodes, reservationId);
           throw error.name === 'VersionError'
@@ -540,7 +651,14 @@ const reserveTickets = async (tickets = [], options = {}) => {
             : error;
         }
       } else if (usesBucketInventory(ticketDoc)) {
-        await reserveFromBuckets(ticketDoc, item.quantity);
+        const allocations = await reserveFromBuckets(ticketDoc, item.quantity);
+        allocations.forEach((alloc) => {
+          allBucketAllocations.push({
+            ticket: ticketDoc._id,
+            bucketIndex: alloc.bucketIndex,
+            quantity: alloc.quantity
+          });
+        });
         ticket = ticketDoc;
       } else {
         ticket = await Ticket.findOneAndUpdate(
@@ -559,7 +677,7 @@ const reserveTickets = async (tickets = [], options = {}) => {
             },
             $set: { updatedAt: new Date() }
           },
-          { new: true }
+          { new: true, lean: true }
         );
       }
 
@@ -591,17 +709,18 @@ const reserveTickets = async (tickets = [], options = {}) => {
       }
     }
   } catch (error) {
-    await releaseTickets(reservedItems, { force: true, reservationId });
+    await releaseTickets(reservedItems, { force: true, reservationId, bucketAllocations: allBucketAllocations });
     throw error;
   }
 
   try {
     await InventoryReservation.create({
       reservationId,
-      expiresAt
+      expiresAt,
+      ...(allBucketAllocations.length > 0 ? { bucketAllocations: allBucketAllocations } : {})
     });
   } catch (error) {
-    await releaseTickets(reservedItems, { force: true, reservationId });
+    await releaseTickets(reservedItems, { force: true, reservationId, bucketAllocations: allBucketAllocations });
     throw error;
   }
 
@@ -613,7 +732,8 @@ const reserveTickets = async (tickets = [], options = {}) => {
 };
 
 const applyRevenue = async (bookingTickets = [], { reservationId = '' } = {}) => {
-  if (!(await claimReservationTransition(reservationId, 'converted'))) {
+  const claim = await claimReservationTransition(reservationId, 'converted');
+  if (!claim.claimed) {
     return { applied: [], skipped: true };
   }
 
@@ -645,6 +765,7 @@ module.exports = {
   applyRevenue,
   ensureInventoryBuckets,
   getInventorySummary,
+  invalidateTicketMetaCache,
   normalizeTicketSelection,
   releaseTickets,
   reserveTickets

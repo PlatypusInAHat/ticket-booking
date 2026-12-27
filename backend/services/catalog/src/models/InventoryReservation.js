@@ -18,6 +18,23 @@ const inventoryReservationSchema = new mongoose.Schema({
     required: true,
     index: true
   },
+  bucketAllocations: [{
+    _id: false,
+    ticket: {
+      type: mongoose.Schema.Types.ObjectId,
+      required: true
+    },
+    bucketIndex: {
+      type: Number,
+      required: true,
+      min: 0
+    },
+    quantity: {
+      type: Number,
+      required: true,
+      min: 1
+    }
+  }],
   releasedAt: Date,
   convertedAt: Date
 }, {

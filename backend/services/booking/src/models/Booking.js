@@ -381,9 +381,8 @@ const bookingSchema = new mongoose.Schema({
   }
 });
 
-// Index for faster queries
+// Index for faster queries (bookingNumber already has unique: true above)
 bookingSchema.index({ user: 1, createdAt: -1 });
-bookingSchema.index({ bookingNumber: 1 });
 bookingSchema.index({ paymentStatus: 1 });
 bookingSchema.index({ bookingStatus: 1, createdAt: -1 });
 bookingSchema.index({ bookingStatus: 1, paymentStatus: 1, expiresAt: 1 });

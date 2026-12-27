@@ -25,6 +25,7 @@ const inventoryBucketSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 inventoryBucketSchema.index({ ticket: 1, bucketIndex: 1 }, { unique: true });
+inventoryBucketSchema.index({ ticket: 1, bucketIndex: 1, availableSeats: 1 });
 inventoryBucketSchema.index({ ticket: 1, availableSeats: 1 });
 
 module.exports = mongoose.model('InventoryBucket', inventoryBucketSchema);

@@ -3,6 +3,7 @@ const Event = require('../models/Event');
 const { ApiError, queryUtils } = require('@ticket-booking/shared');
 const { toPublicTicket } = require('../serializers/ticketSerializer');
 const { canManageCompany } = require('./companyService');
+const { invalidateTicketMetaCache } = require('./catalogInventoryService');
 const { buildSort, parseBoolean, parseDate, parsePositiveInt } = queryUtils;
 
 const PUBLIC_TICKET_LIST_FIELDS = [
@@ -74,18 +75,37 @@ const getAllTickets = async (query) => {
   );
 
   // Read-only list: project only what toPublicTicket emits, skip hydration (.lean()),
-  // and run the count in parallel. `session` is not part of the list payload, so it is not populated.
-  const [tickets, total] = await Promise.all([
-    Ticket.find(filter)
+  // and skip countDocuments on single-page results using limit + 1.
+  let tickets;
+  let total;
+  if (currentPage === 1) {
+    const rows = await Ticket.find(filter)
       .select(PUBLIC_TICKET_LIST_FIELDS)
       .populate('company', 'name slug logo status')
       .populate('event', 'title slug eventType coverImage startsAt endsAt status company location')
-      .skip(skip)
-      .limit(pageSize)
+      .limit(pageSize + 1)
       .sort(sort)
-      .lean(),
-    Ticket.countDocuments(filter)
-  ]);
+      .lean();
+    if (rows.length <= pageSize) {
+      tickets = rows;
+      total = rows.length;
+    } else {
+      tickets = rows.slice(0, pageSize);
+      total = await Ticket.countDocuments(filter);
+    }
+  } else {
+    [tickets, total] = await Promise.all([
+      Ticket.find(filter)
+        .select(PUBLIC_TICKET_LIST_FIELDS)
+        .populate('company', 'name slug logo status')
+        .populate('event', 'title slug eventType coverImage startsAt endsAt status company location')
+        .skip(skip)
+        .limit(pageSize)
+        .sort(sort)
+        .lean(),
+      Ticket.countDocuments(filter)
+    ]);
+  }
 
   return {
     tickets: tickets.map(ticket => toPublicTicket(ticket)),
@@ -102,7 +122,7 @@ const getTicketById = async (id) => {
   const ticket = await Ticket.findById(id)
     .populate('company', 'name slug logo contact address description status verification.status')
     .populate('event', 'title slug eventType description coverImage gallery location startsAt endsAt timezone status saleWindow admission policies tags company')
-    .populate('session', 'startsAt endsAt status');
+    .lean();
   if (!ticket) {
     throw new ApiError(404, 'Ticket not found');
   }
@@ -213,6 +233,7 @@ const updateTicket = async (id, updateData, user) => {
   ticket.updatedAt = new Date();
   
   await ticket.save();
+  invalidateTicketMetaCache(ticket._id.toString());
 
   if (ticket.event && ticket.totalSeats !== previousTotalSeats) {
     await Event.findByIdAndUpdate(ticket.event, {
@@ -235,6 +256,7 @@ const deleteTicket = async (id, user) => {
   }
 
   await Ticket.findByIdAndDelete(id);
+  invalidateTicketMetaCache(id);
 
   if (ticket.event) {
     await Event.findByIdAndUpdate(ticket.event, {
