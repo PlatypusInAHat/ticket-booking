@@ -75,7 +75,7 @@ $MY_IP = (Invoke-RestMethod "https://checkip.amazonaws.com").Trim()
    aws eks update-kubeconfig --name dev-eks --region $REGION --profile location-app
    kubectl apply -f C:\DA\infra\k8s\base\storageclass.yaml
    ```
-3. **`02-data`:** đăng nhập `atlas auth login`, nạp `TF_VAR_mongodb_*`, `TF_VAR_mq_admin_*`, `TF_VAR_redis_auth_token` → `terraform apply`. Sau đó mở Security Group từ EKS Cluster SG (`eks-cluster-sg-dev-eks-*`) sang Redis SG (`6379`) và Amazon MQ SG (`5671-5672`).
+3. **`02-data`:** mặc định dùng **tự dựng MongoDB 8.0 trên EC2 Private Subnet (`mongodb_mode = "ec2"`, `m7i-flex.large` 8 GB RAM + `gp3` 30 GiB 3.000 IOPS + Replica Set `rs0`, không cần Atlas API key)** — chỉ cần nạp `TF_VAR_mongodb_username/password`, `TF_VAR_mq_admin_*`, `TF_VAR_redis_auth_token` → `terraform apply` (nếu muốn quay lại Atlas M0 thì đổi `mongodb_mode = "atlas"`). Sau đó mở Security Group từ EKS Cluster SG (`eks-cluster-sg-dev-eks-*`) sang Redis SG (`6379`) và Amazon MQ SG (`5671-5672`).
 4. **`03-storage`:** nạp `TF_VAR_mongodb_connection_string`, `TF_VAR_jwt_secret`, `TF_VAR_rabbitmq_*`, `TF_VAR_redis_connection_url`, `TF_VAR_eks_service_account_role_arn` → `terraform apply`.
 5. **`04-observability`:** (tùy chọn) `terraform apply` để cài CloudWatch + Prometheus/Grafana/Tempo/OTel Collector (yêu cầu đã apply `storageclass.yaml`).
 
