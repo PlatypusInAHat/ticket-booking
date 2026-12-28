@@ -305,3 +305,101 @@ Người dùng (HTTPS)
 2. **Tinh chỉnh Probe & Pre-warm cho Hot-Sale:** Tăng `waiting-room-service` `livenessProbe.timeoutSeconds` từ mặc định `1s` lên `3–5s` (`failureThreshold: 5`), và pre-warm `minReplicas` (ví dụ `6–8`) trước giờ mở bán lớn để tránh cold-start 15–30s đầu khi traffic dựng đứng.
 3. **Nâng cấp MongoDB Atlas lên `M10+` & VPC Peering/PrivateLink:** Bỏ trần IOPS của `M0` Free Tier, tăng tốc độ ghi tồn kho lên nhiều lần và giữ toàn bộ traffic DB đi trong mạng nội bộ AWS.
 4. **HTTPS Custom Domain + Cloudflare WAF/Rate Limiting:** Gắn domain thật + chứng chỉ ACM trên ALB & CloudFront, bật Cloudflare Proxy + Bot Management làm lớp phòng thủ biên trước CloudFront.
+
+
+---
+
+## 9. Đợt Triển khai & Kiểm thử Toàn diện với MongoDB 8.0 Tự dựng trên EC2 (`2026-12-28`, `dev-20261228-ec2`)
+
+### 9.1 Thay đổi kiến trúc & hạ tầng ở Giai đoạn 3
+- **Chuyển CSDL từ MongoDB Atlas `M0` sang Tự dựng MongoDB `8.0.40` trên EC2 Private Subnet (`mongodb_mode = "ec2"`):**
+  - Instance: **`m7i-flex.large`** (`x86_64`, `2 vCPU`, `8 GB RAM` — Free Tier eligible), Private IP `10.0.11.20:27017` (độ trễ nội bộ VPC `< 1 ms`, bỏ hoàn toàn phí NAT Data cho DB).
+  - Lưu trữ: Ổ dữ liệu **EBS `gp3` 30 GiB (`3.000 IOPS`, `125 MB/s`)**, format XFS, cấu hình **Single-Node Replica Set `rs0`** (hỗ trợ Transaction), xác thực `SCRAM-SHA-256` + `keyFile`, WiredTiger cache `3 GB`, quản trị qua AWS SSM (không public IP, không SSH port 22).
+- **Đường dẫn mới:** CloudFront `https://d1xgr1ddo729i0.cloudfront.net` (`E28XBOMK2FAG2S`, OAC `E5NWMZ12UI3BF`), ALB `k8s-ticketst-ticketst-e54ad57617-1589071504.ap-southeast-2.elb.amazonaws.com`.
+- **Phát hiện & khắc phục 2 lỗi cấu hình thực tế qua bộ kiểm thử End-to-End:**
+  1. Bổ sung 4 khóa secret nội bộ (`INTERNAL_API_KEY`, `SECRET_HASH_KEY`, `DEVICE_FINGERPRINT_SECRET`, `PASSWORD_PEPPER`) và biến **`EVENT_BROKER_URL`** (`amqps://...:5671`) vào `Secret/ticketstage-secrets` để kích hoạt hoàn toàn luồng **Outbox → Amazon MQ RabbitMQ → `checkin-service` / `catalog-service`**.
+  2. Sửa `modules/amazon-mq/main.tf` (bỏ `base64encode` thừa ở `aws_mq_configuration`) và `modules/amazon-mq/outputs.tf` (trả đúng endpoint `amqps://...:5671`).
+
+### 9.2 Kết quả Bộ Kiểm thử Chức năng & Bảo mật Toàn diện (`23/23 PASS — 100%`)
+
+| Nhóm | Mã test | Kịch bản kiểm thử | Kết quả | Chi tiết thực đo |
+| --- | --- | --- | :---: | --- |
+| **Edge / Gateway** | `CF-001` | CloudFront HTTPS SPA (`GET /`) | **PASS** | `HTTP 200`, `677 ms` |
+| **Edge / Gateway** | `GW-001` | Health Readiness (`/health/ready`) | **PASS** | `HTTP 200`, `status=UP`, `332 ms` |
+| **Edge / Gateway** | `GW-002` | Chặn endpoint nội bộ `/internal/*` từ ngoài | **PASS** | `HTTP 404` |
+| **Auth & RBAC** | `AUTH-001` | Đăng ký tài khoản mới (`POST /api/auth/register`) | **PASS** | `HTTP 201` |
+| **Auth & RBAC** | `AUTH-002` | Chặn đăng ký trùng email | **PASS** | `HTTP 409` |
+| **Auth & RBAC** | `AUTH-003` | Chặn đăng nhập sai mật khẩu | **PASS** | `HTTP 401` |
+| **Auth & RBAC** | `AUTH-004` | Đăng nhập hợp lệ 3 vai trò (`user` / `staff` / `admin`) | **PASS** | `200 / 200 / 200` |
+| **Auth & RBAC** | `AUTH-005` | Chặn truy cập route bảo vệ khi thiếu JWT | **PASS** | `HTTP 401` |
+| **Auth & RBAC** | `AUTH-006` | Phân quyền RBAC (`user` vào endpoint `admin` bị chặn) | **PASS** | `user=403`, `admin=200` |
+| **Catalog** | `CAT-001` | Danh sách sự kiện, chi tiết sự kiện & vé qua CloudFront | **PASS** | `HTTP 200`, `10` events |
+| **Catalog** | `CAT-002` | Từ chối sạch Event ID không hợp lệ | **PASS** | `HTTP 404` |
+| **Waiting Room** | `WR-001` | Join phòng chờ với fingerprint mới | **PASS** | `HTTP 202`, `159 ms` |
+| **Waiting Room** | `WR-002` | Join lặp cùng fingerprint (idempotent) | **PASS** | `HTTP 202`, `sameEntryToken=true` |
+| **Waiting Room** | `WR-003` | Poll trạng thái → cấp `accessToken` (`admitted`) | **PASS** | `HTTP 200`, `142 ms` |
+| **Waiting Room** | `WR-004` | Chặn đặt vé khi thiếu `x-waiting-room-token` | **PASS** | `HTTP 428 Precondition Required` |
+| **Waiting Room** | `WR-006` | Chặn đặt vé khi token phòng chờ bị giả mạo | **PASS** | `HTTP 403 Forbidden` |
+| **Waiting Room** | `WR-005` | Đặt vé hợp lệ (`201`) + chặn tái sử dụng token (`409`) | **PASS** | `create=201 (340 ms)`, `replay=409` |
+| **Payment & Booking** | `PAY-001` | Tạo phiên thanh toán mock (`201`) → xử lý (`200`) → tra cứu (`200`) | **PASS** | `proc=200 (194 ms)` |
+| **Payment & Booking** | `BOOK-001` | Danh sách & chi tiết đơn đã xác nhận kèm `passCode` | **PASS** | `bookingStatus=confirmed`, sinh pass QR thành công |
+| **RabbitMQ & Check-in** | `CHK-001` | Outbox → Amazon MQ đồng bộ sang `checkin-service`, xác thực vé | **PASS** | `HTTP 200`, `valid=true` (`Ticket is valid.`) |
+| **RabbitMQ & Check-in** | `CHK-002` | Staff quét check-in (`200`) + chặn quét vé trùng (`409`) + thống kê (`200`) | **PASS** | `scan1=200`, `dupScan=409`, `stats=200` |
+| **RabbitMQ & Inventory** | `BOOK-002` | Hủy đơn `pending` → Outbox hoàn tồn kho tự động về `catalog-service` | **PASS** | `availableSeats: 116 → 115 → 116` |
+| **Notification** | `NOTIF-001` | Đọc & cập nhật tùy chọn thông báo (`GET/PUT /api/notifications/preferences`) | **PASS** | `GET=200`, `PUT=200` |
+
+### 9.3 Kết quả Kiểm thử Tải Cao (`67.000` Requests Tổng, **`0` Lỗi 5xx**, **`0` Oversell**)
+
+| Kịch bản Load Test (MongoDB 8.0 EC2 `m7i-flex.large`) | Tổng req | Thông lượng (RPS / RPM) | Kết quả HTTP | Độ trễ (`p50 / p95 / p99`) | Ghi chú |
+| --- | ---: | ---: | --- | --- | --- |
+| **`LOAD-001` (Join Burst qua Public ALB)** | `1.000` | **`104,8 RPS`** (`~6.290`/phút) | **`1.000/1.000` `202`**, `0` trùng, **`0` 5xx** | `522,0 / 971,3 / 1.501,0 ms` | VN → Sydney (`c=60`, `9,54s`) |
+| **`LOAD-002B` (Public ALB hỗn hợp 75% WR + 25% Events)** | `12.000` | **`392,1 RPS`** (`~23.525`/phút) | **`12.000/12.000` `200`**, **`0` 5xx** | **`191,9 / 539,0 / 829,5 ms`** | VN → Sydney (`100` workers, `30,61s`) |
+| **`LOAD-002A` (In-Cluster VPC 65% WR + 35% Catalog)** | **`50.000`** | **`431,7 RPS`** (`~25.903`/phút) | `48.427` `200`, `1.561` `404` *(hết hạn TTL 10p của token WR cũ)*, **`0` 5xx**, `12` `NET_ERR` (`0,024%`) | Tổng: `35,7 / 939,9 / 1.282,4 ms`<br>**Catalog MongoDB EC2 (`17.500` req): `19,1 / 84,1 / 165,9 ms`** | `120` workers (`112,17s`); chạm trần HPA cả 3 service (`20/20`, `20/20`, `12/12`) & `8/8` node Spot (**12 nodes `Ready`**), `system` giữ nguyên `Ready` |
+| **`LOAD-003` (500 chu kỳ Reserve + Release, `c=60`)** | `1.000` ops | **`206,1 ops/s`** (`~12.366`/phút) | `500/500` reserve & release, tồn kho **`10.000 → 10.000`** | **`274,8 / 652,9 / 829,5 ms`** | **Nhanh gấp `4,90x`** so với Atlas `M0` (`42,1 ops/s`) |
+| **`LOAD-004` (1.000 req đồng thời tranh 100 vé)** | `1.000` | **`197,2 RPS`** (`~11.834`/phút) | **`100` `200` / `900` `400` / `0` `5xx`**, **`oversold=false`** | **`2.611,4 / 4.192,5 / 4.449,8 ms`** | Tổng thời gian **`5,07s`** — **nhanh gấp `7,28x`** bản gốc (`36,93s`) & **`3,59x`** M0 tối ưu (`18,21s`) |
+| **`LOAD-004 EXTREME` (2.000 req đồng thời tranh 100 vé)** | **`2.000`** | **`117,5 RPS`** (`~7.052`/phút) | **`100` `200` / `1.900` `400` / `0` `5xx`**, **`oversold=false`** | `9.739,5 / 14.787,6 / 15.330,0 ms` | Tổng thời gian **`17,02s`** — gấp đôi tải mà vẫn nhanh hơn Atlas `M0` chạy `1.000` req (`18,21s`) |
+| **TỔNG CỘNG ĐỢT TEST `2026-12-28`** | **`67.000` reqs** | — | **`0` lỗi HTTP `5xx`, `0` bán lố vé (`oversold=false`)** | — | **100% ổn định, cả 2 node `system-on-demand` vẫn `Ready`** |
+
+
+### 9.4 Bảng so sánh Hiệu năng 3 Giai đoạn (Atlas `M0` gốc → Atlas `M0` tối ưu → MongoDB 8.0 EC2)
+
+| Chỉ số Benchmark | GĐ 1: Atlas `M0` gốc (`dev-20261227`) | GĐ 2: Atlas `M0` + Tối ưu truy vấn (`-opt`) | **GĐ 3: MongoDB 8.0 EC2 `m7i-flex.large` (`-ec2`)** | Cải thiện (GĐ 3 vs GĐ 1 / GĐ 2) |
+| --- | ---: | ---: | ---: | :---: |
+| **`LOAD-004` (`1.000` req tranh `100` vé) — Tổng thời gian** | `36,93 s` | `18,21 s` | **`5,07 s`** | **Nhanh `7,28x` (`-86,3%`)** / **`3,59x` (`-72,2%`)** |
+| **`LOAD-004` — Tốc độ xử lý tranh chấp (RPS / RPM)** | `27,1 RPS` (`~1.625`/phút) | `54,9 RPS` (`~3.295`/phút) | **`197,2 RPS` (`~11.834`/phút)** | **Gấp `7,28x`** |
+| **`LOAD-004` — `p50` latency** | `31.238,9 ms` | `11.953,2 ms` | **`2.611,4 ms`** | **`-91,6%`** / **`-78,2%`** |
+| **`LOAD-004` — `p95` latency** | `36.320,0 ms` | `17.580,0 ms` | **`4.192,5 ms`** | **`-88,5%`** / **`-76,2%`** |
+| **`LOAD-004` — `p99` latency** | `36.450,0 ms` | `17.690,0 ms` | **`4.449,8 ms`** | **`-87,8%`** / **`-74,8%`** |
+| **`LOAD-003` (`500` chu kỳ reserve+release, `c=60`) — Thông lượng** | `42,1 ops/s` (`~2.526`/phút) | — | **`206,1 ops/s` (`~12.366`/phút)** | **Nhanh `4,90x`** |
+| **`LOAD-003` — `p50` reserve latency** | `1.210,8 ms` | `1.065,5 ms` | **`274,8 ms`** | **`-77,3%`** / **`-74,2%`** |
+| **`LOAD-003` — `p95` / `p99` reserve latency** | `2.009,7 / 2.124,2 ms` | — | **`652,9 / 829,5 ms`** | **`-67,5%` / `-61,0%`** |
+| **Public ALB hỗn hợp (`VN → Sydney`) — `p95`** | `1.350,0 ms` *(200 workers)* | — | **`539,0 ms`** *(100 workers, `392,1 RPS`)* | Giảm mạnh độ trễ người dùng cuối |
+
+### 9.5 Tổng hợp Tốc độ Phản hồi (Người dùng cuối VN → Sydney vs Nội vùng VPC Sydney)
+
+#### A. Trải nghiệm người dùng thực tế từ Việt Nam *(đã bao gồm ~140–160 ms độ trễ cáp biển VN ↔ Sydney)*
+| Thao tác nghiệp vụ | Thời gian phản hồi thực đo | Đánh giá |
+| --- | ---: | --- |
+| **Vào phòng chờ (`Join`) & Poll trạng thái** | **`142 – 159 ms`** *(dưới tải `12.000` req: `p50 = 191,9 ms`, `p95 = 539,0 ms`)* | Rất nhanh *(sát độ trễ mạng vật lý)* |
+| **Xem danh sách sự kiện / vé (`/api/events`, `/api/tickets`)** | **`239 – 251 ms`** | Mượt tức thì |
+| **Thanh toán mock (`/api/payment/process`)** | **`194 ms`** | Rất nhanh |
+| **Đặt vé trọn gói (`POST /api/bookings` — giữ ghế + Outbox)** | **`240 – 340 ms`** *(qua CloudFront lần đầu `516 ms`)* | Mượt, dưới 0,5 giây |
+| **Hủy đơn hoàn vé (`PUT /api/bookings/:id/cancel`)** | **`264 ms`** | Nhanh |
+| **Đăng nhập / Đăng ký (`bcrypt` + `PASSWORD_PEPPER`)** | **`1.200 – 1.392 ms`** | Chuẩn bảo mật chống brute-force |
+
+#### B. Tốc độ xử lý thuần bên trong hệ thống *(Nội vùng VPC Sydney — không gồm RTT cáp biển)*
+| Tác vụ bên trong cụm EKS (`dev-eks`) | `p50` | `p95` | `p99` | Ghi chú |
+| --- | ---: | ---: | ---: | --- |
+| **Đọc Catalog trên MongoDB 8.0 EC2 (`17.500` reqs trong đợt 50k)** | **`19,1 ms`** | **`84,1 ms`** | **`165,9 ms`** | Dưới `20 ms` trung vị, dưới `85 ms` ở `p95` |
+| **Tổng hỗn hợp `50.000` reqs (`65%` WR + `35%` Catalog)** | **`35,7 ms`** | `939,9 ms` | `1.282,4 ms` | `p95` tăng ở cuối đợt do `waiting-room` chạm trần `12/12` pod (`268%` CPU) |
+| **Ghi tồn kho Reserve + Release (`LOAD-003`, `c=60`)** | **`274,8 ms`** | **`652,9 ms`** | **`829,5 ms`** | `206,1 ops/s`, tồn kho khớp `10.000 → 10.000` |
+| **Tranh chấp ghi `1.000` req tranh `100` vé (`LOAD-004`)** | **`2.611,4 ms`** | **`4.192,5 ms`** | **`4.449,8 ms`** | Xong trong `5,07s`, `0` oversell |
+
+### 9.6 Snapshot Autoscaling (HPA & Cluster Autoscaler) tại đỉnh đợt `50.000+` Requests
+- **HPA chạm trần tối đa ở cả 3 tầng nóng:**
+  - `api-gateway`: `2 → 20/20` pods (`cpu: 122% / 65%`, `mem: 43% / 75%`)
+  - `catalog-service`: `2 → 20/20` pods (`cpu: 126% / 65%`)
+  - `waiting-room-service`: `2 → 12/12` pods (`cpu: 268% / 60%`)
+  - Các service còn lại ổn định ở mức nền (`booking`: `3/40`, `auth`: `2/12`, `checkin`: `2/12`, `notification`: `2/12`).
+- **Cluster Autoscaler:** Mở rộng nhóm `dev-eks-app-spot` lên trọn **`8/8` nodes** → tổng cụm đạt **`12/12` nodes `Ready`** (`2 system + 8 app-spot + 2 app-critical`).
+- **Độ ổn định Observability:** Nhờ hạ `OTEL_TRACES_SAMPLER_ARG=0.05`, cả **2 node `system-on-demand`** và **`15/15` pod `monitoring`** giữ nguyên trạng thái **`Ready` / `Running`** suốt đợt test `67.000` requests (khắc phục hoàn toàn điểm nghẽn `NotReady` của ngày `2026-12-27`).
