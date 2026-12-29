@@ -403,3 +403,47 @@ Người dùng (HTTPS)
   - Các service còn lại ổn định ở mức nền (`booking`: `3/40`, `auth`: `2/12`, `checkin`: `2/12`, `notification`: `2/12`).
 - **Cluster Autoscaler:** Mở rộng nhóm `dev-eks-app-spot` lên trọn **`8/8` nodes** → tổng cụm đạt **`12/12` nodes `Ready`** (`2 system + 8 app-spot + 2 app-critical`).
 - **Độ ổn định Observability:** Nhờ hạ `OTEL_TRACES_SAMPLER_ARG=0.05`, cả **2 node `system-on-demand`** và **`15/15` pod `monitoring`** giữ nguyên trạng thái **`Ready` / `Running`** suốt đợt test `67.000` requests (khắc phục hoàn toàn điểm nghẽn `NotReady` của ngày `2026-12-27`).
+
+
+---
+
+## 10. Phương pháp & Cách thức Thực hiện Kiểm thử (Test Methodology cho Tài liệu Đồ án)
+
+Để đảm bảo số liệu kiểm thử khách quan, không gây nhiễu dữ liệu người dùng thật và phản ánh đúng cả **trải nghiệm người dùng cuối** lẫn **năng lực xử lý thuần của hệ thống**, toàn bộ quá trình kiểm thử được chia thành **4 lớp** theo trình tự từ đơn vị đến chịu tải cực hạn:
+
+### 10.1 Chuẩn bị dữ liệu cô lập (Isolated Test Fixtures)
+- Không chạy kiểm thử tải lên 10 sự kiện demo thật. Dùng script `backend/scripts/prepareHotSaleLoadTest.js` tạo các bộ dữ liệu riêng biệt có slug tách biệt (`HOT_SALE_FIXTURE_KEY`):
+  - **Fixture Tồn kho lớn (`10.000` vé):** Dùng cho bài kiểm thử vào hàng chờ (`LOAD-001`), tải hỗn hợp (`LOAD-002`) và giữ/nhả vé lặp lại (`LOAD-003`).
+  - **Fixture Chống Oversell (`100` vé):** Dùng riêng cho bài kiểm thử tranh chấp cực hạn (`LOAD-004`: `400`, `1.000` và `2.000` request đồng thời tranh đúng `100` vé, không hoàn lại) để kiểm chứng tuyệt đối `reservedSucceeded == 100` và `finalAvailableSeats == 0`.
+- Mỗi lần đo chạy trên một fixture mới để đảm bảo trạng thái tồn kho ban đầu hoàn toàn sạch.
+
+### 10.2 Lớp 1 — Kiểm thử Đơn vị (Unit Tests — Jest)
+- Chạy cục bộ ngay sau mỗi lần tối ưu truy vấn (`npx jest` trên bộ test của `catalog`, `booking`, `waiting-room`).
+- Kết quả: **`27/27` test cases PASS**, đảm bảo các tối ưu (`EVALSHA`, Lua atomic, `bucketAllocations` `bulkWrite`, `limit + 1`) không làm sai lệch logic nghiệp vụ trước khi build Docker image.
+
+### 10.3 Lớp 2 — Kiểm thử Chức năng & Bảo mật End-to-End (`23/23` Test Cases)
+- Viết bộ script kiểm thử tự động bằng Node.js `fetch` gọi trực tiếp vào hệ thống thật qua **CloudFront HTTPS** và **AWS ALB**, kiểm tra toàn bộ vòng đời nghiệp vụ của 7 microservices:
+  1. **Edge & Network Security (`CF-001`, `GW-001`, `GW-002`):** Kiểm tra tải SPA từ S3/CloudFront OAC, `/health/ready`, và xác minh mọi đường dẫn `/internal/*` bị chặn ở `api-gateway` (cùng Zero-Trust NetworkPolicy trong K8s).
+  2. **Auth & RBAC (`AUTH-001..006`):** Đăng ký tài khoản mới, chặn trùng email (`409`), chặn sai mật khẩu (`401`), đăng nhập đủ 3 vai trò (`user`, `staff`, `admin`), chặn thiếu JWT (`401`) và kiểm tra phân quyền (`user` bị `403`, `admin` được `200`).
+  3. **Waiting Room & Chống gian lận (`WR-001..006`):** Tạo lượt xếp hàng mới (`202`), kiểm tra idempotency khi gửi trùng `deviceFingerprint`, poll lấy `accessToken`, kiểm tra chặn đặt vé khi thiếu token (`428`), chặn token bị sửa chữ ký (`403`), và chứng minh **single-use token** (gọi đặt vé lần 1 `201`, gọi lại cùng token lần 2 bị `409 Conflict`).
+  4. **Thanh toán, Outbox, RabbitMQ & Check-in (`PAY-001`, `BOOK-001..002`, `CHK-001..002`, `NOTIF-001`):** Tạo phiên thanh toán mock → xử lý thanh toán → xác nhận đơn sinh mã QR `passCode` → chờ **Outbox Publisher** đẩy sự kiện qua **Amazon MQ RabbitMQ (AMQPS TLS 5671)** sang `checkin-service` → staff xác thực & quét vé (`200`), quét lại vé đó lần 2 bị chặn (`409`) → hủy một đơn `pending` khác và kiểm chứng tồn kho tự động cộng trả đúng `116 → 115 → 116` qua RabbitMQ.
+
+### 10.4 Lớp 3 — Kiểm thử Tải & Chịu lỗi (Load & Stress Testing — `67.000` Requests)
+Áp dụng **2 điểm đặt máy phát tải (Load Generators)** để tách bạch độ trễ mạng Internet với hiệu năng thật của server:
+1. **Phát tải từ máy người dùng tại Việt Nam → AWS Sydney (Public ALB):**
+   - `LOAD-001` (Join Burst): `60` worker đồng thời gửi `1.000` yêu cầu `POST /api/waiting-room/join` với `1.000` `deviceFingerprint` khác nhau → kiểm tra `1.000/1.000` HTTP `202`, `0` token trùng lặp.
+   - `LOAD-002B` (Tải hỗn hợp Public): `100` worker gửi `12.000` request (`75%` poll Waiting Room + `25%` đọc `/api/events`) qua AWS ALB để đo trải nghiệm thực tế của người dùng Việt Nam.
+2. **Phát tải từ bên trong cụm EKS tại vùng Sydney (In-Cluster VPC — loại bỏ ~150 ms RTT cáp biển):**
+   - `LOAD-002A` (`50.000` request hỗn hợp): Khởi chạy một pod phát tải độc lập (`node:20-alpine` ở namespace `default`, không bị giới hạn CPU của app pod) với `120` worker gọi thẳng vào `http://api-gateway.ticketstage.svc.cluster.local:5000` theo tỉ lệ `65%` Waiting Room status (Redis) + `25%` `/api/events` + `10%` `/api/tickets` (MongoDB 8.0 EC2).
+   - Đo riêng từng phân vị độ trễ **`p50`, `p95`, `p99`** (sắp xếp mảng thời gian phản hồi thực đo của từng request bằng `performance.now()`) cho toàn bộ tải, cho riêng Redis Waiting Room và cho riêng MongoDB 8.0 EC2.
+3. **Kiểm thử Ghi Tồn kho & Chống Bán lố vé (`LOAD-003` & `LOAD-004`):**
+   - Chạy từ bên trong `booking-service` pod gọi trực tiếp vào `http://catalog-service:5102/internal/catalog/tickets/reserve` và `/release` (kèm `x-internal-api-key`) để ép thẳng áp lực ghi vào MongoDB mà không bị Waiting Room cản lại:
+     - `LOAD-003`: `60` worker chạy `500` chu kỳ **giữ vé rồi nhả vé ngay** (`1.000` lệnh ghi) → kiểm tra `finalAvailable == initialAvailable` (`10.000 → 10.000`).
+     - `LOAD-004`: Bắn đồng thời bằng `Promise.all` **`1.000` request** (và bài cực hạn **`2.000` request**) cùng tranh **đúng `100` vé** trên cùng 1 loại vé, **không release** → kiểm chứng tuyệt đối: đúng `100` HTTP `200`, đúng `900` (hoặc `1.900`) HTTP `400`, `0` HTTP `5xx`, tồn kho cuối `= 0`, `oversold = false`.
+
+### 10.5 Lớp 4 — Quan sát Autoscaling & Phản hồi Hạ tầng (Observability & Scaling Verification)
+- Trong và ngay sau các đợt tải, ghi nhận ảnh chụp trực tiếp từ Kubernetes Metrics Server & AWS EC2:
+  - `kubectl -n ticketstage get hpa` (theo dõi CPU/RAM thực tế và số replica scale tự động: `api-gateway 2→20`, `catalog 2→20`, `waiting-room 2→12`).
+  - `kubectl -n ticketstage get pods` (xác nhận `0 Restarts`, theo dõi pod mới chuyển sang `Running`).
+  - `kubectl get nodes -L eks.amazonaws.com/nodegroup` (xác nhận Cluster Autoscaler tự thuê thêm EC2 Spot `t4g.small` lên đủ `8/8` node và 2 node `system-on-demand` vẫn `Ready`).
+- Áp dụng **vòng lặp Đo → Phân tích điểm nghẽn → Tối ưu → Đo lại cùng kịch bản** qua 3 mốc (GĐ 1 Atlas `M0` gốc → GĐ 2 Atlas `M0` tối ưu truy vấn → GĐ 3 MongoDB 8.0 EC2 `m7i-flex.large`) để định lượng chính xác hiệu quả của từng quyết định kiến trúc.
