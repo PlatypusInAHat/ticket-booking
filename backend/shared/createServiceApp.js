@@ -23,6 +23,7 @@ const createServiceApp = ({
   health = {}
 }) => {
   const app = express();
+  app.disable('x-powered-by');
   const trustProxy = process.env.TRUST_PROXY;
 
   if (trustProxy) {

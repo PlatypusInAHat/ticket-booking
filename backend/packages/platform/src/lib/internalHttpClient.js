@@ -1,6 +1,26 @@
+const http = require('http');
+const https = require('https');
 const axios = require('axios');
 const ApiError = require('../../../shared/src/lib/ApiError');
 const { normalizeServiceUrl } = require('./serviceUrl');
+
+// Keep internal client sockets alive slightly shorter (60s) than upstream Node.js
+// server.keepAliveTimeout (65s) so upstreams never close a socket mid-reuse.
+const sharedHttpAgent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 1000,
+  maxSockets: 256,
+  maxFreeSockets: 64,
+  timeout: 60000
+});
+
+const sharedHttpsAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 1000,
+  maxSockets: 256,
+  maxFreeSockets: 64,
+  timeout: 60000
+});
 
 const circuitStates = new Map();
 
@@ -32,6 +52,7 @@ const getCircuitState = (serviceKey) => {
 const isTransientError = (error) => {
   const status = error.response?.status;
   const code = error.code || '';
+  const message = String(error.message || '').toLowerCase();
 
   return (
     status === 429 ||
@@ -41,7 +62,9 @@ const isTransientError = (error) => {
     code === 'ECONNABORTED' ||
     code === 'ECONNRESET' ||
     code === 'ECONNREFUSED' ||
-    code === 'ETIMEDOUT'
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    message.includes('socket hang up')
   );
 };
 
@@ -145,7 +168,9 @@ const createInternalHttpRequester = ({ getCorrelationId } = {}) => {
           headers: buildHeaders(headers),
           timeout,
           responseType,
-          validateStatus
+          validateStatus,
+          httpAgent: sharedHttpAgent,
+          httpsAgent: sharedHttpsAgent
         });
 
         markCircuitSuccess(state);

@@ -13,7 +13,7 @@ const errorHandler = (err, req, res, next) => {
   const response = {
     success: false,
     message: error.message,
-    ...(process.env.NODE_ENV === 'development' && { stack: error.stack })
+    ...(process.env.EXPOSE_ERROR_STACK === 'true' && { stack: error.stack })
   };
 
   res.status(error.statusCode).json(response);

@@ -13,6 +13,7 @@ const { correlationIdMiddleware } = require('../../middleware/correlationId');
 const errorHandler = require('../../middleware/error');
 const { cryptoUtils, corsOptions, serviceUrl } = require('@ticket-booking/platform');
 const { requestInternalService } = require('../../shared/internalHttpClient');
+const configureHttpServer = require('../../shared/configureHttpServer');
 const { verifyAccessToken } = require('../../shared/waitingRoomToken');
 const {
   buildHealthPayload,
@@ -360,9 +361,10 @@ app.use((req, res) => {
 app.use(errorHandler);
 
 if (process.env.NODE_ENV !== 'test') {
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     console.log(`[${SERVICE_NAME}] running on port ${PORT}`);
   });
+  configureHttpServer(server, { serviceName: SERVICE_NAME });
 }
 
 module.exports = app;

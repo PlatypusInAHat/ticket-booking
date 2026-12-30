@@ -3,6 +3,7 @@ process.env.SERVICE_NAME = process.env.SERVICE_NAME || 'waiting-room-service';
 require('../../shared/tracing').startTracing({ serviceName: process.env.SERVICE_NAME });
 
 const createServiceApp = require('../../shared/createServiceApp');
+const configureHttpServer = require('../../shared/configureHttpServer');
 const routes = require('../../services/waiting-room/src/routes');
 const { getRedisClient } = require('../../shared/redisClient');
 
@@ -30,7 +31,8 @@ const app = createServiceApp({
 
 const port = process.env.WAITING_ROOM_SERVICE_PORT || 5106;
 if (process.env.NODE_ENV !== 'test') {
-  app.listen(port, () => console.log(`[waiting-room-service] running on port ${port}`));
+  const server = app.listen(port, () => console.log(`[waiting-room-service] running on port ${port}`));
+  configureHttpServer(server, { serviceName: 'waiting-room-service' });
 }
 
 module.exports = app;
